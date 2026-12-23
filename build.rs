@@ -35,6 +35,13 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DAOZAI_BUNDLED_CPU_PROBE");
     println!("cargo:rustc-check-cfg=cfg(daozai_bundled_cpu_probe)");
+    // 探针按需下载时用：打包脚本传入探针的 SHA-256，编进主程序用于校验下载结果。
+    println!("cargo:rerun-if-env-changed=DAOZAI_CPU_PROBE_SHA256");
+    if let Ok(hash) = env::var("DAOZAI_CPU_PROBE_SHA256") {
+        let hash = hash.trim().to_ascii_lowercase();
+        assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "DAOZAI_CPU_PROBE_SHA256 必须是 64 位十六进制 SHA-256");
+        println!("cargo:rustc-env=DAOZAI_CPU_PROBE_SHA256={hash}");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

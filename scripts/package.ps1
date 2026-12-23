@@ -16,12 +16,15 @@ try {
         # QuickJS 的 C 断言使用宽字符源文件名，MSVC 要单独去掉构建目录前缀。
         $originalCL = $env:CL
         $originalTestBuild = $env:DAOZAI_TEST_BUILD
-        $originalCpuProbe = $env:DAOZAI_BUNDLED_CPU_PROBE
+        $originalCpuProbeHash = $env:DAOZAI_CPU_PROBE_SHA256
         try {
             Remove-Item Env:DAOZAI_TEST_BUILD -ErrorAction SilentlyContinue
+            # CPU 采集器不再内嵌进主 exe（省约 38 MB）：随发布提供独立资产，主程序首次启用温度监测时按哈希校验下载。
+            Remove-Item Env:DAOZAI_BUNDLED_CPU_PROBE -ErrorAction SilentlyContinue
             $cpuProbeOutput = Join-Path $targetDirectory 'cpu-temperature-probe'
             & (Join-Path $projectRoot 'tools/cpu-temperature-probe/publish.ps1') -OutputDirectory $cpuProbeOutput | Out-Host
-            $env:DAOZAI_BUNDLED_CPU_PROBE = (Get-Item -LiteralPath (Join-Path $cpuProbeOutput 'CpuTemperatureProbe.exe')).FullName
+            $cpuProbe = Get-Item -LiteralPath (Join-Path $cpuProbeOutput 'CpuTemperatureProbe.exe')
+            $env:DAOZAI_CPU_PROBE_SHA256 = (Get-FileHash -LiteralPath $cpuProbe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             $trimFlags = $privatePaths | ForEach-Object { '"/d1trimfile:' + $_ + '"' }
             $env:CL = (@($originalCL) + $trimFlags) -join ' '
             cargo +stable-x86_64-pc-windows-msvc build --locked --release --features sdk-js,sdk-material --bin daozai --bin daozai-codex-adapter --target x86_64-pc-windows-msvc
@@ -29,8 +32,11 @@ try {
         } finally {
             $env:CL = $originalCL
             $env:DAOZAI_TEST_BUILD = $originalTestBuild
-            $env:DAOZAI_BUNDLED_CPU_PROBE = $originalCpuProbe
+            if ($null -eq $originalCpuProbeHash) { Remove-Item Env:DAOZAI_CPU_PROBE_SHA256 -ErrorAction SilentlyContinue } else { $env:DAOZAI_CPU_PROBE_SHA256 = $originalCpuProbeHash }
         }
+    }
+    if (-not $cpuProbe) {
+        $cpuProbe = Get-Item -LiteralPath (Join-Path $targetDirectory 'cpu-temperature-probe\CpuTemperatureProbe.exe')
     }
     if (-not $Executable) {
         $Executable = Join-Path $targetDirectory 'x86_64-pc-windows-msvc\release\daozai.exe'
@@ -74,10 +80,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
     $archive = Join-Path $outputDirectory "$packageName.zip"
     Compress-Archive -LiteralPath $stagingDirectory -DestinationPath $archive
-    @($setup, $archive) | ForEach-Object {
+    # 与主程序版本配套的 CPU 采集器，单独上传为发布资产（主程序按需下载并用编译期哈希校验）。
+    $probeAsset = Join-Path $outputDirectory 'CpuTemperatureProbe.exe'
+    Copy-Item -LiteralPath $cpuProbe.FullName -Destination $probeAsset -Force
+    @($setup, $archive, $probeAsset) | ForEach-Object {
         $checksum = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()
         "$checksum  $([IO.Path]::GetFileName($_))"
     } | Set-Content -LiteralPath (Join-Path $outputDirectory 'SHA256SUMS.txt') -Encoding ascii
     Write-Output $setup
     Write-Output $archive
+    Write-Output $probeAsset
 } finally { Pop-Location }

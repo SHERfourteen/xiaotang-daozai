@@ -11,7 +11,7 @@ use windows::Win32::{
 };
 
 pub(crate) const NATIVE_CPU_AVAILABLE: bool =
-    cfg!(daozai_bundled_cpu_probe) || option_env!("DAOZAI_TEST_BUILD").is_some();
+    cfg!(daozai_bundled_cpu_probe) || option_env!("DAOZAI_CPU_PROBE_SHA256").is_some() || option_env!("DAOZAI_TEST_BUILD").is_some();
 
 #[repr(C)]
 struct Sample {
@@ -102,30 +102,12 @@ fn pawnio_installed() -> bool {
     }
 }
 
-pub(crate) fn start_cpu_probe() -> Result<(), &'static str> {
-    let failed = crate::tr!("无法启动 CPU 采集器", "Could not start the CPU sensor reader");
-    if !NATIVE_CPU_AVAILABLE {
-        return Err(failed);
-    }
-    // 模块重新开启后，首帧读数可能还没回到界面。
-    if read().2 {
-        return Ok(());
-    }
-    if !pawnio_installed() {
-        return Err(crate::tr!("请先安装 PawnIO 驱动", "Install the PawnIO driver first"));
-    }
-    #[cfg(daozai_bundled_cpu_probe)]
-    let (path, _verified) = {
-        const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/CpuTemperatureProbe.exe"));
-        let path = crate::model::config_dir().join("cpu-temperature-probe")
-            .join(concat!("CpuTemperatureProbe-", env!("CARGO_PKG_VERSION"), ".exe"));
-        // 保持只共享读取的句柄，防止已校验的文件在启动前被覆盖。
-        let verified = prepare_bundled_probe(&path, BYTES).map_err(|_| failed)?;
-        (path, verified)
-    };
-    #[cfg(not(daozai_bundled_cpu_probe))]
-    let path = std::env::current_exe().map_err(|_| failed)?
-        .with_file_name("cpu-temperature-probe").join("CpuTemperatureProbe.exe");
+fn probe_cache_path() -> std::path::PathBuf {
+    crate::model::config_dir().join("cpu-temperature-probe")
+        .join(concat!("CpuTemperatureProbe-", env!("CARGO_PKG_VERSION"), ".exe"))
+}
+
+fn launch_probe(path: &std::path::Path) -> Result<(), &'static str> {
     let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let args: Vec<_> = format!("--serve {}", std::process::id())
         .encode_utf16()
@@ -141,7 +123,132 @@ pub(crate) fn start_cpu_probe() -> Result<(), &'static str> {
             SW_HIDE,
         )
     };
-    if result.0 as isize > 32 { Ok(()) } else { Err(failed) }
+    if result.0 as isize > 32 { Ok(()) } else { Err(crate::tr!("无法启动 CPU 采集器", "Could not start the CPU sensor reader")) }
+}
+
+pub(crate) fn start_cpu_probe() -> Result<(), String> {
+    let failed = || crate::tr!("无法启动 CPU 采集器", "Could not start the CPU sensor reader").to_owned();
+    if !NATIVE_CPU_AVAILABLE {
+        return Err(failed());
+    }
+    // 模块重新开启后，首帧读数可能还没回到界面。
+    if read().2 {
+        return Ok(());
+    }
+    if !pawnio_installed() {
+        return Err(crate::tr!("请先安装 PawnIO 驱动", "Install the PawnIO driver first").to_owned());
+    }
+    #[cfg(daozai_bundled_cpu_probe)]
+    {
+        const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/CpuTemperatureProbe.exe"));
+        let path = probe_cache_path();
+        // 保持只共享读取的句柄，防止已校验的文件在启动前被覆盖。
+        let _verified = prepare_bundled_probe(&path, BYTES).map_err(|_| failed())?;
+        launch_probe(&path).map_err(|error| error.to_owned())
+    }
+    #[cfg(not(daozai_bundled_cpu_probe))]
+    {
+        let path = probe_cache_path();
+        if probe_download::is_ready(&path) {
+            launch_probe(&path).map_err(|error| error.to_owned())
+        } else {
+            Err(probe_download::request(path))
+        }
+    }
+}
+
+/// 未内嵌探针时：首次启用温度监测再按需下载（校验 SHA-256、缓存到数据目录、
+/// 完成后自动请求管理员授权启动），避免所有用户都为 38 MB 的 .NET 探针买单。
+#[cfg(not(daozai_bundled_cpu_probe))]
+mod probe_download {
+    use super::*;
+    use std::io::Read;
+    use std::sync::{atomic::AtomicBool, Mutex};
+
+    const MAX_BYTES: u64 = 80 * 1024 * 1024;
+    static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+    static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+    fn expected_sha256() -> Option<&'static str> {
+        option_env!("DAOZAI_CPU_PROBE_SHA256")
+    }
+
+    pub(super) fn sha256_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+        digest.as_ref().iter().fold(String::new(), |mut out, byte| { let _ = write!(out, "{byte:02x}"); out })
+    }
+
+    /** 已缓存的探针文件是否与编译期哈希一致。 */
+    pub(super) fn is_ready(path: &std::path::Path) -> bool {
+        let Some(expected) = expected_sha256() else { return false; };
+        std::fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes).eq_ignore_ascii_case(expected))
+    }
+
+    fn urls() -> Vec<String> {
+        // 测试或自建镜像可用它覆盖下载地址（支持 http://127.0.0.1）。
+        if let Ok(url) = std::env::var("DAOZAI_CPU_PROBE_URL") {
+            let url = url.trim().to_owned();
+            if !url.is_empty() { return vec![url]; }
+        }
+        vec![
+            format!("https://github.com/Renly1994/xiaotang-daozai/releases/download/v{}/CpuTemperatureProbe.exe", env!("CARGO_PKG_VERSION")),
+            format!("https://gitee.com/xiaotangtoken/xiaotang-daozai/releases/download/v{}/CpuTemperatureProbe.exe", env!("CARGO_PKG_VERSION")),
+        ]
+    }
+
+    fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+        let response = agent.get(url)
+            .set("User-Agent", concat!("Daozai/", env!("CARGO_PKG_VERSION")))
+            .call().map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        response.into_reader().take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > MAX_BYTES { return Err(crate::tr!("CPU 采集器文件过大", "CPU sensor file is too large").to_owned()); }
+        Ok(bytes)
+    }
+
+    /** 发起下载并立即返回给界面的提示；下载、校验、落盘、提权启动都在后台线程完成。 */
+    pub(super) fn request(path: std::path::PathBuf) -> String {
+        if DOWNLOADING.load(Ordering::Acquire) {
+            return crate::tr!("正在下载 CPU 采集器，请稍候…", "Downloading the CPU sensor reader…").to_owned();
+        }
+        let previous = LAST_ERROR.lock().unwrap_or_else(|error| error.into_inner()).take();
+        DOWNLOADING.store(true, Ordering::Release);
+        let spawned = std::thread::Builder::new().name("daozai-cpu-probe-download".into()).spawn(move || {
+            let result = download_and_launch(&path);
+            DOWNLOADING.store(false, Ordering::Release);
+            if let Err(error) = result {
+                *LAST_ERROR.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
+            }
+        });
+        if spawned.is_err() {
+            DOWNLOADING.store(false, Ordering::Release);
+            return crate::tr!("无法启动 CPU 采集器下载", "Could not start the CPU sensor download").to_owned();
+        }
+        previous.unwrap_or_else(|| crate::tr!("正在下载 CPU 采集器（约 40 MB），完成后会请求管理员授权", "Downloading the CPU sensor reader (about 40 MB); administrator consent will be requested when done").to_owned())
+    }
+
+    fn download_and_launch(path: &std::path::Path) -> Result<(), String> {
+        let expected = expected_sha256().ok_or_else(|| crate::tr!("未配置 CPU 采集器校验值", "CPU sensor checksum is not configured").to_owned())?;
+        let agent = crate::updates::http_agent_builder()?.build();
+        let mut last = crate::tr!("无法下载 CPU 采集器", "Could not download the CPU sensor reader").to_owned();
+        for url in urls() {
+            let bytes = match fetch(&agent, &url) {
+                Ok(bytes) => bytes,
+                Err(error) => { last = error; continue; }
+            };
+            if !sha256_hex(&bytes).eq_ignore_ascii_case(expected) {
+                last = crate::tr!("CPU 采集器校验失败", "CPU sensor reader checksum mismatch").to_owned();
+                continue;
+            }
+            if let Some(directory) = path.parent() {
+                std::fs::create_dir_all(directory).map_err(|error| format!("{error}"))?;
+            }
+            crate::model::atomic_write(path, &bytes).map_err(|error| format!("{error}"))?;
+            return launch_probe(path).map_err(|error| error.to_owned());
+        }
+        Err(last)
+    }
 }
 
 pub(in crate::performance) fn pause_probe() -> Option<std::os::windows::io::OwnedHandle> {
@@ -245,6 +352,14 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), payload);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(daozai_bundled_cpu_probe))]
+    fn probe_download_hash_matches_known_vector() {
+        assert_eq!(super::probe_download::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(!super::probe_download::is_ready(std::path::Path::new("daozai-missing-probe.exe")));
     }
 
     #[test]
