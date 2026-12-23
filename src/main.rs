@@ -812,6 +812,9 @@ impl eframe::App for Shell {
         let display=daozai::display_layout::selected(&self.app.displays,self.app.island_display_id()).cloned();
         #[cfg(windows)]
         let display=display.as_ref();
+        // 底部停靠 + 自动隐藏任务栏：由任务栏窗口事件唤醒重算停靠边，不再常驻 32ms 轮询。
+        #[cfg(windows)]
+        daozai::native::watch_bottom_bar(if self.app.settings.dock==daozai::model::Dock::Bottom {display.map_or(0,|d|d.auto_bottom as isize)}else{0});
         #[cfg(windows)]
         {
             // 拖动时提前读取空位，拖到任务栏上才能立即放进去。
@@ -860,7 +863,8 @@ impl eframe::App for Shell {
         let bounds=display.map(|d|if lane.is_some() {d.bounds} else {d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar())});
         #[cfg(windows)]
         if self.app.settings.dock==daozai::model::Dock::Bottom && display.is_some_and(|d|d.auto_bottom!=0) && !self.hidden {
-            ctx.request_repaint_after(Duration::from_millis(32));
+            // 任务栏弹出/收回由 native::watch_bottom_bar 的 WinEvent 钩子唤醒；这里只留 500ms 兜底采样。
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
         #[cfg(windows)]
         if !self.placed || refresh || self.placed_lane!=lane || self.placed_canvas!=Some(self.app.canvas(self.horizontal_width)) || self.placed_bounds!=bounds || self.placement_scale!=ctx.pixels_per_point() || self.placement_key!=placement_key {

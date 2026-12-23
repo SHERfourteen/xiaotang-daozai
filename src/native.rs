@@ -98,6 +98,59 @@ thread_local! {
     /// 触摸展开会话期间临时安装的空白点击监看钩子（只在会话内安装，避免常驻全局鼠标钩子）。
     static TOUCH_TAP_HOOK: std::cell::Cell<Option<HHOOK>> = const { std::cell::Cell::new(None) };
     static TOUCH_TAP_HWND: std::cell::Cell<Option<HWND>> = const { std::cell::Cell::new(None) };
+    static BOTTOM_BAR_WATCH: std::cell::RefCell<BottomBarWatch> = std::cell::RefCell::new(BottomBarWatch::default());
+}
+
+/// 底部停靠时监听自动隐藏任务栏：任务栏滑出/收回会发出对象事件，唤醒界面重算停靠边，
+/// 替代每 32ms 一次的常驻重绘轮询。
+#[derive(Default)]
+struct BottomBarWatch {
+    hwnd: isize,
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+unsafe extern "system" fn on_bottom_bar(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND, _object: i32, _child: i32, _thread: u32, _time: u32) {
+    if hwnd.0.is_null() { return; }
+    let target = BOTTOM_BAR_WATCH.with(|watch| watch.borrow().hwnd);
+    if target == 0 { return; }
+    // 任务栏本体或它的子窗口移动/显隐都算，只关心当前这块自动隐藏任务栏。
+    if hwnd.0 as isize == target || GetAncestor(hwnd, GA_ROOT).0 as isize == target {
+        FG_CONTEXT.with_borrow(|context| {
+            if let Some(ctx)=context {ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);}
+        });
+    }
+}
+
+/// 设置要监听的自动隐藏任务栏窗口（0 表示停止监听）。每帧调用，只在句柄变化时重建钩子。
+pub fn watch_bottom_bar(hwnd: isize) {
+    BOTTOM_BAR_WATCH.with(|watch| {
+        let mut watch = watch.borrow_mut();
+        if watch.hwnd == hwnd { return; }
+        watch.hwnd = hwnd;
+        unsafe {
+            for hook in watch.hooks.drain(..) { let _ = UnhookWinEvent(hook); }
+            if hwnd != 0 {
+                let mut pid = 0u32;
+                let thread = GetWindowThreadProcessId(HWND(hwnd as *mut std::ffi::c_void), Some(&mut pid));
+                // 只接收任务栏所在线程的事件，避免系统里其它窗口移动/显隐唤醒本进程。
+                if thread != 0 {
+                    for (min, max) in [(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE), (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE)] {
+                        let hook = SetWinEventHook(min, max, None, Some(on_bottom_bar), pid, thread, WINEVENT_OUTOFCONTEXT);
+                        if !hook.is_invalid() { watch.hooks.push(hook); }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// 窗口销毁时撤掉任务栏监听，避免钩子指向已释放的界面上下文。
+pub fn unwatch_bottom_bar() {
+    BOTTOM_BAR_WATCH.with(|watch| {
+        let mut watch = watch.borrow_mut();
+        watch.hwnd = 0;
+        unsafe { for hook in watch.hooks.drain(..) { let _ = UnhookWinEvent(hook); } }
+    });
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1923,6 +1976,7 @@ impl Drop for Window {
             CLICK_THROUGH_HOLD.set(ClickThroughHold::default());
             FG_CONTEXT.set(None);
         }
+        unwatch_bottom_bar();
         unsafe {
             let _ = RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS_ID);
             if !self.hook.is_invalid() {
@@ -1967,6 +2021,62 @@ mod tests {
             assert!(set_island_hotkey(hwnd, None));
             DestroyWindow(other).unwrap();
             DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn bottom_bar_watch_installs_and_releases_taskbar_hooks() {
+        let _guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, windows::core::w!("STATIC"), None,
+                WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            watch_bottom_bar(hwnd.0 as isize);
+            BOTTOM_BAR_WATCH.with(|watch| {
+                let watch = watch.borrow();
+                assert_eq!(watch.hwnd, hwnd.0 as isize);
+                assert!(!watch.hooks.is_empty(), "应给任务栏窗口挂上显隐/移动监听");
+            });
+            let previous = BOTTOM_BAR_WATCH.with(|watch| watch.borrow().hooks.iter().map(|hook| hook.0 as isize).collect::<Vec<_>>());
+            watch_bottom_bar(hwnd.0 as isize);
+            let same = BOTTOM_BAR_WATCH.with(|watch| watch.borrow().hooks.iter().map(|hook| hook.0 as isize).collect::<Vec<_>>());
+            assert_eq!(previous, same, "同一句柄不应重复重建钩子");
+            watch_bottom_bar(0);
+            BOTTOM_BAR_WATCH.with(|watch| {
+                let watch = watch.borrow();
+                assert_eq!(watch.hwnd, 0);
+                assert!(watch.hooks.is_empty(), "不再使用自动隐藏任务栏时应释放钩子");
+            });
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn taskbar_window_events_wake_the_ui_through_the_bottom_bar_hook() {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE, SW_HIDE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE, PM_REMOVE};
+        let _guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, windows::core::w!("STATIC"), None,
+                WS_POPUP, 0, 0, 40, 40, None, None, None, None).unwrap();
+            let ctx = eframe::egui::Context::default();
+            FG_CONTEXT.set(Some(ctx.clone()));
+            watch_bottom_bar(hwnd.0 as isize);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(hwnd, HWND::default(), 120, 120, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let mut message = MSG::default();
+            for _ in 0..100 {
+                while PeekMessageW(&mut message, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                if ctx.has_requested_repaint() { break; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let woke = ctx.has_requested_repaint();
+            watch_bottom_bar(0);
+            FG_CONTEXT.set(None);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            DestroyWindow(hwnd).unwrap();
+            assert!(woke, "任务栏窗口的移动/显隐事件应通过钩子唤醒界面重绘");
         }
     }
 
