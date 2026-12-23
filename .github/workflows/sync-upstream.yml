@@ -1,0 +1,136 @@
+name: Sync upstream & build fork
+
+on:
+  schedule:
+    # 每天 09:17（北京时间）；GitHub cron 使用 UTC
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      UPSTREAM_URL: https://github.com/Renly1994/xiaotang-daozai.git
+      FEATURE_BRANCH: feat/vertical-taskbar-dock
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure git identity
+        shell: pwsh
+        run: |
+          git config user.name "SHERfourteen"
+          git config user.email "111401964+SHERfourteen@users.noreply.github.com"
+
+      - name: Fetch upstream and fork branches
+        shell: pwsh
+        run: |
+          if (git remote | Select-String -SimpleMatch 'upstream') { git remote set-url upstream $env:UPSTREAM_URL }
+          else { git remote add upstream $env:UPSTREAM_URL }
+          git fetch upstream main --force
+          git fetch origin main $env:FEATURE_BRANCH --force
+
+      - name: Merge upstream into main
+        id: main_sync
+        shell: pwsh
+        run: |
+          git merge --no-edit upstream/main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $local = (git rev-parse HEAD).Trim()
+          $remote = (git rev-parse origin/main).Trim()
+          $changed = ($local -ne $remote).ToString().ToLower()
+          "main_changed=$changed" >> $env:GITHUB_OUTPUT
+
+      - name: Rebase feature branch onto upstream/main
+        id: rebase
+        shell: pwsh
+        run: |
+          git switch -C $env:FEATURE_BRANCH "origin/$env:FEATURE_BRANCH"
+          $remote = (git rev-parse HEAD).Trim()
+          git rebase upstream/main
+          if ($LASTEXITCODE -ne 0) {
+            git rebase --abort 2>$null
+            Write-Error "rebase 冲突：上游改动了同一批代码，需要手动处理后再运行。"
+            exit 1
+          }
+          $local = (git rev-parse HEAD).Trim()
+          $changed = ($local -ne $remote).ToString().ToLower()
+          "feature_changed=$changed" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Rust
+        if: steps.rebase.outputs.feature_changed == 'true' || steps.main_sync.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        if: steps.rebase.outputs.feature_changed == 'true' || steps.main_sync.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test taskbar and side dock
+        if: steps.rebase.outputs.feature_changed == 'true' || steps.main_sync.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          cargo test --locked --features sdk-js,sdk-material --lib taskbar -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --features sdk-js,sdk-material --lib side_dock -- --test-threads=1
+          exit $LASTEXITCODE
+
+      - name: Build release
+        if: steps.rebase.outputs.feature_changed == 'true' || steps.main_sync.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          cargo build --locked --release --features sdk-js,sdk-material --bin daozai --bin daozai-codex-adapter
+
+      - name: Push synced branches
+        shell: pwsh
+        run: |
+          if ("${{ steps.rebase.outputs.feature_changed }}" -eq "true") {
+            git push --force-with-lease origin $env:FEATURE_BRANCH
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ("${{ steps.main_sync.outputs.main_changed }}" -eq "true") {
+            git push origin main
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Upload build artifact
+        if: steps.rebase.outputs.feature_changed == 'true' || steps.main_sync.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daozai-fork-windows-x64
+          path: |
+            target/release/daozai.exe
+            target/release/daozai-codex-adapter.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish fork-latest pre-release
+        if: steps.rebase.outputs.feature_changed == 'true' || steps.main_sync.outputs.main_changed == 'true' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $upstream = (git rev-parse --short upstream/main).Trim()
+          $sha = (git rev-parse --short HEAD).Trim()
+          $title = "Fork latest (upstream $upstream, fork $sha)"
+          $notes = "由 GitHub Actions 自动构建：$env:FEATURE_BRANCH @ $sha，基于 upstream/main $upstream。下载 daozai.exe 覆盖安装目录同名文件即可更新（覆盖前先退出岛仔并备份旧版）。"
+          gh release view fork-latest *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create fork-latest target/release/daozai.exe target/release/daozai-codex-adapter.exe --prerelease --title $title --notes $notes
+          } else {
+            gh release upload fork-latest target/release/daozai.exe target/release/daozai-codex-adapter.exe --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit fork-latest --prerelease --title $title --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
