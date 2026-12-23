@@ -1233,28 +1233,36 @@ impl Window {
 
     /// 使用目标屏幕的物理坐标定位，并在缩放、岛体大小、水平位置或屏幕连接变化后重新校正。
     /// `scale` 是主窗口的实际像素比（系统 DPI × 岛体大小），画布按它同步调整物理尺寸。
-    /// `lane` 是任务栏模式的画布中线（物理像素）和画布高度（逻辑点），给出时不使用 `offset` 和 `shift`。
+    /// `lane` 是任务栏模式的画布中线（横向任务栏是物理横坐标，竖向任务栏是物理纵坐标）
+    /// 和沿停靠边的画布尺寸（逻辑点），给出时不使用 `offset` 和 `shift`。
     /// `shift` 是 OLED 像素偏移的位移（物理像素），按当前停靠画面的屏幕余量收窄后叠加。
     pub fn place_on_display(&mut self, scale:f32, bounds:crate::display_layout::Bounds, offset:f32, dock:crate::model::Dock, shift:(i32,i32), canvas:crate::display_layout::Canvas, lane:Option<(i32,f32)>)->bool {
         unsafe {
             let horizontal_width=canvas.width;
+            let vertical_lane=lane.is_some() && dock.is_side();
+            let canvas_height=if vertical_lane {canvas.side.1} else {lane.map_or(canvas.height,|(_,height)|height)};
+            let (canvas_w,canvas_h)=if dock.is_side() {canvas.side}
+                else {(horizontal_width+crate::app::CANVAS_W-crate::app::WIN_W,canvas_height)};
             // 顶部：水平居中 + 水平偏移；左右：贴边 + 竖直偏移，画布换成竖向的大小。
-            let origin=if dock.is_side() {
-                crate::display_layout::side_origin(bounds,dock,canvas.side,crate::side_dock::SIDE_HALF_EXTENT,scale,offset)
-            } else {crate::display_layout::canvas_origin(bounds,dock,scale,offset,&canvas)};
-            let Some((x,y))=origin else{return false;};
+            let origin=if lane.is_some() {Some((0,0))}
+                else if dock.is_side() {
+                    crate::display_layout::side_origin(bounds,dock,canvas.side,crate::side_dock::SIDE_HALF_EXTENT,scale,offset)
+                } else {crate::display_layout::canvas_origin(bounds,dock,scale,offset,&canvas)};
+            let Some(origin)=origin else{return false;};
             // OLED 像素偏移只沿不贴边的一轴让开。位置拉满或屏幕太窄时少挪、不挪，
             // 贴边的一侧也保持严丝合缝，刘海不会和屏幕边缘裂开。
             let half=if dock.is_side() {crate::side_dock::SIDE_HALF_EXTENT}
                 else {canvas.half_extent};
             let (back,forth)=crate::display_layout::shift_slack(bounds,scale,half,offset,dock);
             let (dx,dy)=(shift.0.clamp(-back,forth),shift.1.clamp(-back,forth));
-            let canvas_height=lane.map_or(canvas.height,|(_,height)|height);
-            let (x,y)=if let Some((center,_))=lane {
-                (center-(horizontal_width*scale/2.0).round() as i32,bounds.bottom-(canvas_height*scale).round() as i32)
-            } else if dock.is_side() {(x,y+dy)} else {(x+dx,y)};
-            let (canvas_w,canvas_h)=if dock.is_side() {canvas.side}
-                else {(horizontal_width+crate::app::CANVAS_W-crate::app::WIN_W,canvas_height)};
+            let (x,y)=if let Some((center,extent))=lane {
+                if vertical_lane {
+                    let width=(canvas_w*scale).round() as i32;
+                    (if dock==crate::model::Dock::Left {bounds.left}else{bounds.right-width},center-(canvas_h*scale/2.0).round() as i32)
+                } else {
+                    (center-(horizontal_width*scale/2.0).round() as i32,bounds.bottom-(extent*scale).round() as i32)
+                }
+            } else if dock.is_side() {(origin.0,origin.1+dy)} else {(origin.0+dx,origin.1)};
             let (w,h)=((canvas_w*scale).round() as i32,(canvas_h*scale).round() as i32);
             let full=RECT{left:0,top:0,right:w,bottom:h};
             let region=self.crop.applied.unwrap_or(full);

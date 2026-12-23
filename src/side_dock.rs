@@ -42,8 +42,14 @@ impl SideItem {
 }
 
 impl App {
-    pub(crate) fn dock(&self) -> Dock { self.settings.dock }
-    pub(crate) fn side(&self) -> bool { self.settings.dock.is_side() }
+    /// 当前实际停靠的边。任务栏停在竖向任务栏里时，按左 / 右停靠来排版和展开。
+    pub fn dock(&self) -> Dock {
+        if let Some(lane) = self.taskbar_lane {
+            if lane.edge.is_side() { return lane.edge; }
+        }
+        self.settings.dock
+    }
+    pub(crate) fn side(&self) -> bool { self.dock().is_side() }
 
     /// 竖向胶囊里依次显示的内容。
     pub(crate) fn side_items(&self) -> Vec<SideItem> {
@@ -100,7 +106,9 @@ impl App {
     /// 岛体离停靠边的空隙。任务栏模式下画布底边是任务栏底边。
     pub(crate) fn side_gap(&self) -> f32 {
         if let Some(lane) = self.taskbar_lane {
-            let resting = (lane.height - self.h.pos.min(lane.height)) / 2.0;
+            // 任务栏里：收起时在任务栏厚度内居中，展开后让开整条任务栏。
+            let thickness = if self.side() { self.w.pos } else { self.h.pos };
+            let resting = (lane.height - thickness.min(lane.height)) / 2.0;
             return crate::anim::lerp(resting, lane.height + PILL_GAP, self.taskbar_lift.pos);
         }
         if self.settings.island_shape != IslandShape::Pill { return 0.0; }

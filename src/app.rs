@@ -3089,7 +3089,10 @@ impl App {
         let dpi=display.scale(zoom);
         let mut scale=self.settings.island_scale().min(width/(2.0*crate::display_layout::ISLAND_HALF_EXTENT*dpi));
         // 胶囊连同悬停时的微胀都留在任务栏里。
-        if let Some(slot)=self.taskbar_slot {scale=scale.min(slot.height() as f32/((BAR_H*SWELL.1+4.0)*dpi));}
+        if let Some(slot)=self.taskbar_slot {
+            let thick=if slot.vertical() {crate::side_dock::SIDE_BAR_W} else {BAR_H};
+            scale=scale.min(slot.thickness() as f32/((thick*SWELL.1+4.0)*dpi));
+        }
         if self.open {
             let margin=if self.side() {2.0*(FLARE+4.0)} else {PILL_GAP+2.0};
             scale=scale.min(height/((self.h.target+margin)*dpi));
@@ -3116,12 +3119,14 @@ impl App {
     }
 
     /// 任务栏模式的画布中线（物理像素）和画布高度（逻辑点）。
-    pub fn taskbar_placement(&self)->Option<(i32,f32)> {self.taskbar_lane.map(|lane|(lane.center,self.canvas_height()))}
+    pub fn taskbar_placement(&self)->Option<(i32,f32)> {
+        self.taskbar_lane.map(|lane|(lane.center,if lane.vertical() {self.canvas(0.0).side.1} else {self.canvas_height()}))
+    }
 
     /// 横向停靠时的画布高度。任务栏模式下面板在任务栏上方，画布还要包含任务栏。
     pub fn canvas_height(&self)->f32 {
         let office=if self.office_on() {self.settings.office_size.height()+PAGE_SHORTCUT_ROW_H+PILL_GAP+24.0} else {0.0};
-        WIN_H.max(office)+self.taskbar_lane.map_or(0.0,|lane|lane.height+PILL_GAP)
+        WIN_H.max(office)+self.taskbar_lane.filter(|lane|!lane.vertical()).map_or(0.0,|lane|lane.height+PILL_GAP)
     }
 
     /// 横向停靠时画布的基础宽度。工作台更宽，两侧还要放得下未读胶囊和阴影。
@@ -3136,12 +3141,13 @@ impl App {
     /// 当前岛体需要的整块画布。
     pub fn canvas(&self,width:f32)->crate::display_layout::Canvas {
         use crate::side_dock::{SIDE_H,SIDE_HALF_EXTENT,SIDE_W};
+        let lane_thickness=self.taskbar_lane.filter(|lane|lane.vertical()).map_or(0.0,|lane|lane.height);
         let side=if self.office_on() {
             let size=self.settings.office_size;
             // 岛体靠近屏幕上下边时，高面板要往里挪，画布上下得留出这段距离。
             let half=(size.height()+PAGE_SHORTCUT_ROW_H)/2.0+FLARE+4.0;
-            (SIDE_W.max(size.width()+81.0),SIDE_H.max(2.0*(2.0*half-SIDE_HALF_EXTENT)+8.0))
-        } else {(SIDE_W,SIDE_H)};
+            (SIDE_W.max(size.width()+81.0)+lane_thickness,SIDE_H.max(2.0*(2.0*half-SIDE_HALF_EXTENT)+8.0))
+        } else {(SIDE_W+lane_thickness,SIDE_H)};
         crate::display_layout::Canvas {width:width.max(WIN_W),height:self.canvas_height(),side,half_extent:self.strip_half_extent()}
     }
 
@@ -3184,6 +3190,13 @@ impl App {
     /// 展开后胶囊原来的位置仍算悬停，鼠标从任务栏移向面板时不会收起。这里不接收点击。
     fn taskbar_bridge(&self,win:Rect,panel:Rect)->Option<Rect> {
         let lane=self.taskbar_lane.filter(|_|self.open)?;
+        if lane.vertical() {
+            // 竖向任务栏：胶囊在任务栏里，展开面板在内侧，悬停区横跨两者之间的空隙。
+            let len=(self.base_size().1+self.unread_stack_len(false)).min(lane.width);
+            let cy=win.center().y+lane.body_center(len);
+            let (from,to)=if lane.edge==model::Dock::Left {(win.left(),panel.left()+1.0)}else{(panel.right()-1.0,win.right())};
+            return Some(Rect::from_min_max(Pos2::new(from.min(to),cy-len/2.0),Pos2::new(from.max(to),cy+len/2.0)));
+        }
         // 歌词和未读图标也属于原来的悬停区域。
         let width=(self.base_size().0+self.unread_stack_len(true)).min(lane.width);
         let x=win.center().x+lane.body_center(width);
@@ -4613,8 +4626,14 @@ impl App {
             Vec2::new(along(win.center().x,body.center().x,bounds.left()-body.left(),bounds.right()-body.right()),0.0)
         };
         let offset=if let Some(lane)=self.taskbar_lane {
-            let slot=win.center().x+lane.body_center(body.width())-body.center().x;
-            Vec2::new(lerp(slot,offset.x,anim::clamp01(self.taskbar_lift.pos)),offset.y)
+            if lane.vertical() {
+                // 竖向任务栏：收起时胶囊沿空位对齐到起点或末端；展开后过渡到正常的侧边避让位移。
+                let slot=win.center().y+lane.body_center(body.height())-body.center().y;
+                Vec2::new(offset.x,lerp(slot,offset.y,anim::clamp01(self.taskbar_lift.pos)))
+            } else {
+                let slot=win.center().x+lane.body_center(body.width())-body.center().x;
+                Vec2::new(lerp(slot,offset.x,anim::clamp01(self.taskbar_lift.pos)),offset.y)
+            }
         }else{offset};
         (offset,badge.map(|r|r.translate(offset)),notice.map(|r|r.translate(offset)))
     }
@@ -5229,14 +5248,25 @@ impl App {
         drag.moved|=((point.0-from.0) as f32).hypot((point.1-from.1) as f32)>24.0*scale;
         if was && !drag.moved {return true;}
         let inside=self.taskbar_drop.filter(|slot|{
-            // 离开时多留半个任务栏的缓冲，停在上沿不会来回跳。
-            let top=slot.bar.top-if was {slot.height()/2}else{0};
-            (slot.bar.left..slot.bar.right).contains(&point.0) && (top..=slot.bar.bottom).contains(&point.1)
+            // 离开时多留半个任务栏的缓冲，停在任务栏内侧不会来回跳。
+            let buffer=if was {slot.thickness()/2}else{0};
+            if slot.vertical() {
+                let left=slot.bar.left-if slot.edge==model::Dock::Right {buffer}else{0};
+                let right=slot.bar.right+if slot.edge==model::Dock::Left {buffer}else{0};
+                (left..=right).contains(&point.0) && (slot.bar.top..slot.bar.bottom).contains(&point.1)
+            } else {
+                (slot.bar.left..slot.bar.right).contains(&point.0) && ((slot.bar.top-buffer)..=slot.bar.bottom).contains(&point.1)
+            }
         });
-        let Some(slot)=inside else {self.settings.taskbar=false;return false;};
+        let Some(slot)=inside else {
+            // 从竖向任务栏拖出来时，落在原来的那一侧；横向任务栏仍回到普通的底部停靠。
+            if let Some(lane)=self.taskbar_lane { if lane.vertical() { self.settings.dock=lane.edge; } }
+            self.settings.taskbar=false;return false;
+        };
         // 放回自动选中的空位时保持自动。
-        if self.settings.taskbar_spot!=model::TaskbarSpot::Auto || !(slot.left..=slot.right).contains(&point.0) {
-            self.settings.taskbar_spot=if point.0<slot.split {model::TaskbarSpot::Left}else{model::TaskbarSpot::Tray};
+        let along=if slot.vertical() {point.1}else{point.0};
+        if self.settings.taskbar_spot!=model::TaskbarSpot::Auto || !(slot.left..=slot.right).contains(&along) {
+            self.settings.taskbar_spot=if along<slot.split {model::TaskbarSpot::Left}else{model::TaskbarSpot::Tray};
         }
         self.settings.dock=model::Dock::Bottom;
         self.settings.taskbar=true;

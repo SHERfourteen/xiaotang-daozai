@@ -1,10 +1,11 @@
-//! 任务栏停靠：岛仔仍是自己的置顶窗口，收起时落在任务栏的空位里，展开时停在任务栏上沿。
+//! 任务栏停靠：岛仔仍是自己的置顶窗口，收起时落在任务栏的空位里，展开时停在任务栏内侧。
 //!
-//! 空位按任务栏按钮的真实位置计算。Windows 11 的任务栏按钮由 XAML 绘制，传统子窗口
-//! （如 `MSTaskSwWClass`）的坐标与画面不一致，只能通过无障碍接口读取。
+//! 支持贴在屏幕底边的横向任务栏，以及贴在屏幕左、右边的竖向任务栏。空位按任务栏按钮的
+//! 真实位置计算。Windows 11 的任务栏按钮由 XAML 绘制，传统子窗口（如 `MSTaskSwWClass`）
+//! 的坐标与画面不一致，只能通过无障碍接口读取。
 
 use crate::display_layout::{Bounds, ISLAND_HALF_EXTENT};
-use crate::model::TaskbarSpot;
+use crate::model::{Dock, TaskbarSpot};
 
 /// 与相邻按钮、屏幕边缘的间隔（未缩放的逻辑点）。
 const BUTTON_GAP: f32 = 8.0;
@@ -20,71 +21,104 @@ pub struct Slot {
     /// 所在任务栏的窗口句柄和可见范围。
     pub window: isize,
     pub bar: Bounds,
+    /// 任务栏贴着的屏幕边缘：Bottom 为横向任务栏，Left / Right 为竖向任务栏。
+    pub edge: Dock,
+    /// 沿任务栏主轴的起点和终点：横向任务栏是 X，竖向任务栏是 Y。
     pub left: i32,
     pub right: i32,
-    /// 靠右端对齐（贴着托盘）；否则靠左端对齐。
+    /// 靠主轴末端对齐（横向贴托盘，竖向贴底部托盘）；否则靠起点对齐。
     pub anchor_right: bool,
     /// 任务栏是浅色。
     pub light: bool,
-    /// 拖到任务栏时，落在这条横坐标左边放左侧，右边放托盘旁。
+    /// 拖到任务栏时，落在这条主轴坐标前放起点侧，后放托盘旁。
     pub split: i32,
 }
 
 impl Slot {
-    pub fn height(&self) -> i32 { self.bar.bottom - self.bar.top }
+    pub fn vertical(&self) -> bool { self.edge.is_side() }
+
+    /// 任务栏的厚度（垂直于主轴），物理像素。
+    pub fn thickness(&self) -> i32 {
+        if self.vertical() { self.bar.right - self.bar.left } else { self.bar.bottom - self.bar.top }
+    }
+
+    /// 空位所在的任务栏是否属于这块屏幕。
+    pub fn on_display(&self, screen: Bounds) -> bool {
+        match self.edge {
+            Dock::Left => self.bar.top >= screen.top && self.bar.bottom <= screen.bottom && self.bar.left == screen.left,
+            Dock::Right => self.bar.top >= screen.top && self.bar.bottom <= screen.bottom && self.bar.right == screen.right,
+            _ => self.bar.left >= screen.left && self.bar.right <= screen.right && self.bar.bottom == screen.bottom,
+        }
+    }
 }
 
-/// 换算到画布逻辑点的空位。横向以画布中线为原点，画布底边就是任务栏底边。
+/// 换算到画布逻辑点的空位。横向任务栏以画布中线为原点、底边贴任务栏底边；
+/// 竖向任务栏同样以画布中线为原点，沿 Y 轴度量。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lane {
+    /// 任务栏厚度（逻辑点）。
     pub height: f32,
     pub left: f32,
+    /// 沿任务栏主轴的可用长度（逻辑点）。
     pub width: f32,
     pub anchor_right: bool,
-    /// 画布中线（也是展开面板的中心）的物理横坐标。
+    /// 画布中线（也是展开面板的中心）：横向任务栏是物理横坐标，竖向任务栏是物理纵坐标。
     pub center: i32,
+    /// 任务栏贴着的屏幕边缘。
+    pub edge: Dock,
 }
 
 impl Lane {
+    pub fn vertical(&self) -> bool { self.edge.is_side() }
+
     pub fn new(slot: &Slot, screen: Bounds, ppp: f32) -> Option<Self> {
-        if !ppp.is_finite() || ppp <= 0.0 || slot.right <= slot.left || slot.height() <= 0 { return None; }
+        if !ppp.is_finite() || ppp <= 0.0 || slot.right <= slot.left || slot.thickness() <= 0 { return None; }
+        let vertical = slot.vertical();
         // 展开面板与胶囊同侧对齐，再收回屏幕内。
-        let half = crate::app::PW / 2.0 * ppp;
+        let half = if vertical { crate::app::PH / 2.0 * ppp } else { crate::app::PW / 2.0 * ppp };
         let center = if slot.anchor_right { slot.right as f32 - half } else { slot.left as f32 + half };
-        let reserve = ISLAND_HALF_EXTENT * ppp;
-        let (low, high) = (screen.left as f32 + reserve, screen.right as f32 - reserve);
-        let center = if low <= high { center.clamp(low, high) } else { (screen.left + screen.right) as f32 / 2.0 }.round();
+        let reserve = if vertical { crate::side_dock::SIDE_HALF_EXTENT * ppp } else { ISLAND_HALF_EXTENT * ppp };
+        let (low, high) = if vertical {
+            (screen.top as f32 + reserve, screen.bottom as f32 - reserve)
+        } else {
+            (screen.left as f32 + reserve, screen.right as f32 - reserve)
+        };
+        let center = if low <= high { center.clamp(low, high) } else {
+            (if vertical { screen.top + screen.bottom } else { screen.left + screen.right }) as f32 / 2.0
+        }.round();
         Some(Self {
-            height: slot.height() as f32 / ppp,
+            height: slot.thickness() as f32 / ppp,
             left: (slot.left as f32 - center) / ppp,
             width: (slot.right - slot.left) as f32 / ppp,
             anchor_right: slot.anchor_right,
             center: center as i32,
+            edge: slot.edge,
         })
     }
 
-    /// 宽 `width` 的岛体中心相对画布中线的位置。
+    /// 长 `width` 的岛体中心相对画布中线的位置。
     pub fn body_center(&self, width: f32) -> f32 {
         if self.anchor_right { self.left + self.width - width / 2.0 } else { self.left + width / 2.0 }
     }
 }
 
-/// 从已占用的横向区间里挑一段空位。`scale` 是系统缩放（不含岛体大小）。
+/// 从已占用的主轴区间里挑一段空位。`scale` 是系统缩放（不含岛体大小）。
 #[cfg(any(windows, test))]
-fn free_slot(window: isize, bar: Bounds, occupied: &[(i32, i32)], scale: f32, spot: TaskbarSpot, previous: Option<Slot>) -> Option<Slot> {
+fn free_slot(window: isize, bar: Bounds, edge: Dock, occupied: &[(i32, i32)], scale: f32, spot: TaskbarSpot, previous: Option<Slot>) -> Option<Slot> {
     let px = |v: f32| (v * scale).round() as i32;
-    let mut occupied: Vec<_> = occupied.iter().map(|&(l, r)| (l.max(bar.left), r.min(bar.right))).filter(|(l, r)| r > l).collect();
+    let (start, end) = if edge.is_side() { (bar.top, bar.bottom) } else { (bar.left, bar.right) };
+    let mut occupied: Vec<_> = occupied.iter().map(|&(l, r)| (l.max(start), r.min(end))).filter(|(l, r)| r > l).collect();
     // 没有读到任何按钮说明任务栏还没准备好，不能当成整条空着。
     if occupied.is_empty() { return None; }
     occupied.sort_unstable();
     let mut slots = Vec::new();
-    let mut from = bar.left;
-    for (left, right) in occupied.into_iter().chain([(bar.right, bar.right)]) {
+    let mut from = start;
+    for (left, right) in occupied.into_iter().chain([(end, end)]) {
         if left > from {
             let slot = Slot {
-                window, bar, light: false, split: 0, anchor_right: from != bar.left,
-                left: from + px(if from == bar.left { EDGE_GAP } else { BUTTON_GAP }),
-                right: left - px(if left == bar.right { EDGE_GAP } else { BUTTON_GAP }),
+                window, bar, edge, light: false, split: 0, anchor_right: from != start,
+                left: from + px(if from == start { EDGE_GAP } else { BUTTON_GAP }),
+                right: left - px(if left == end { EDGE_GAP } else { BUTTON_GAP }),
             };
             if slot.right - slot.left >= px(MIN_WIDTH) { slots.push(slot); }
         }
@@ -92,7 +126,7 @@ fn free_slot(window: isize, bar: Bounds, occupied: &[(i32, i32)], scale: f32, sp
     }
     let width = |slot: &Slot| slot.right - slot.left;
     let (first, last) = (*slots.first()?, *slots.last()?);
-    let split = if slots.len() > 1 { (first.right + last.left) / 2 } else { (bar.left + bar.right) / 2 };
+    let split = if slots.len() > 1 { (first.right + last.left) / 2 } else { (start + end) / 2 };
     for slot in &mut slots { slot.split = split; }
     match spot {
         TaskbarSpot::Left => return slots.first().copied(),
@@ -100,7 +134,7 @@ fn free_slot(window: isize, bar: Bounds, occupied: &[(i32, i32)], scale: f32, sp
         TaskbarSpot::Auto => {}
     }
     let best = slots.iter().copied().max_by_key(width)?;
-    let kept = previous.filter(|old| old.window == window && old.bar == bar).and_then(|old| {
+    let kept = previous.filter(|old| old.window == window && old.bar == bar && old.edge == edge).and_then(|old| {
         slots.iter().copied().filter(|slot| slot.left < old.right && slot.right > old.left && slot.anchor_right == old.anchor_right)
             .max_by_key(width)
     });
@@ -147,7 +181,7 @@ mod watch {
             let target = Target { screen: display.bounds, work: display.work, scale: display.scale(1.0), island, spot };
             *self.shared.target.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
             self.shared.slot.lock().unwrap_or_else(|e| e.into_inner())
-                .filter(|slot| slot.bar.left >= display.bounds.left && slot.bar.right <= display.bounds.right && slot.bar.bottom == display.bounds.bottom)
+                .filter(|slot| slot.on_display(display.bounds))
         }
     }
 
@@ -205,16 +239,31 @@ mod watch {
         pid
     }
 
-    /// 目标屏幕底边的横向任务栏。
-    unsafe fn find_bar(target: Target, known: Option<isize>) -> Option<(HWND, Bounds)> {
+    /// 目标屏幕上的任务栏：优先底边横向任务栏，否则左 / 右边的竖向任务栏。
+    unsafe fn find_bar(target: Target, known: Option<isize>) -> Option<(HWND, Bounds, Dock)> {
         let matching = |hwnd: HWND| {
             let mut bar = window_bounds(hwnd).filter(|_| IsWindowVisible(hwnd).as_bool())?;
             let screen = target.screen;
-            if bar.left < screen.left || bar.right > screen.right || bar.bottom != screen.bottom
-                || bar.right - bar.left <= (bar.bottom - bar.top) * 2 { return None; }
-            // 小任务栏的窗口可能高于画面，以工作区让出的高度为准。
-            if target.work.bottom > bar.top && target.work.bottom < bar.bottom { bar.top = target.work.bottom; }
-            Some((hwnd, bar))
+            // 底部横向任务栏。
+            if bar.left >= screen.left && bar.right <= screen.right && bar.bottom == screen.bottom
+                && bar.right - bar.left > (bar.bottom - bar.top) * 2 {
+                // 小任务栏的窗口可能高于画面，以工作区让出的高度为准。
+                if target.work.bottom > bar.top && target.work.bottom < bar.bottom { bar.top = target.work.bottom; }
+                return Some((hwnd, bar, Dock::Bottom));
+            }
+            if bar.top < screen.top - 2 || bar.bottom > screen.bottom + 2 { return None; }
+            // 左侧竖向任务栏。
+            if bar.left == screen.left && bar.right <= screen.right && (bar.bottom - bar.top) > (bar.right - bar.left) * 2 {
+                // 小任务栏的窗口可能宽过可见画面，以工作区让出的宽度为准。
+                if target.work.left > bar.left && target.work.left < bar.right { bar.right = target.work.left; }
+                return Some((hwnd, bar, Dock::Left));
+            }
+            // 右侧竖向任务栏。
+            if bar.right == screen.right && bar.left >= screen.left && (bar.bottom - bar.top) > (bar.right - bar.left) * 2 {
+                if target.work.right < bar.right && target.work.right > bar.left { bar.left = target.work.right; }
+                return Some((hwnd, bar, Dock::Right));
+            }
+            None
         };
         // 开始菜单打开时任务栏升到更高层，枚举窗口找不到它，先用上次的句柄。
         if let Some(found) = known.and_then(|known| matching(HWND(known as _))) { return Some(found); }
@@ -241,18 +290,18 @@ mod watch {
     }
 
     unsafe fn scan(ui: &IUIAutomation, target: Target, previous: Option<Slot>) -> Scan {
-        let Some((hwnd, bar)) = find_bar(target, previous.map(|slot| slot.window)) else { return Scan::Missing };
-        let Ok(mut occupied) = buttons(ui, hwnd, bar) else { return Scan::Unreadable };
+        let Some((hwnd, bar, edge)) = find_bar(target, previous.map(|slot| slot.window)) else { return Scan::Missing };
+        let Ok(mut occupied) = buttons(ui, hwnd, bar, edge) else { return Scan::Unreadable };
         if occupied.is_empty() { return Scan::Unreadable; }
         if let Some(tray) = FindWindowExW(hwnd, None, w!("TrayNotifyWnd"), PCWSTR::null()).ok().and_then(|tray| window_bounds(tray)) {
-            occupied.push((tray.left, tray.right));
+            occupied.push(if edge.is_side() { (tray.top, tray.bottom) } else { (tray.left, tray.right) });
         }
-        occupied.extend(foreign_children(hwnd));
+        occupied.extend(foreign_children(hwnd, bar, edge));
         let light = light_taskbar();
-        Scan::Read(free_slot(hwnd.0 as isize, bar, &occupied, target.scale, target.spot, previous).map(|slot| Slot { light, ..slot }))
+        Scan::Read(free_slot(hwnd.0 as isize, bar, edge, &occupied, target.scale, target.spot, previous).map(|slot| Slot { light, ..slot }))
     }
 
-    unsafe fn buttons(ui: &IUIAutomation, hwnd: HWND, bar: Bounds) -> windows::core::Result<Vec<(i32, i32)>> {
+    unsafe fn buttons(ui: &IUIAutomation, hwnd: HWND, bar: Bounds, edge: Dock) -> windows::core::Result<Vec<(i32, i32)>> {
         // 一次取回全部位置，避免逐个按钮跨进程查询。
         let cache = ui.CreateCacheRequest()?;
         cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
@@ -261,23 +310,38 @@ mod watch {
         let mut found = Vec::new();
         for index in 0..items.Length()? {
             let rect = items.GetElement(index)?.CachedBoundingRectangle()?;
+            if rect.right <= rect.left || rect.bottom <= rect.top { continue; }
             // 弹出的菜单和预览也挂在任务栏下面，只算任务栏范围内的按钮。
-            if rect.right > rect.left && rect.top >= bar.top - 2 && rect.bottom <= bar.bottom + 2 && rect.bottom > rect.top { found.push((rect.left, rect.right)); }
+            let (inside, interval) = if edge.is_side() {
+                (rect.left >= bar.left - 2 && rect.right <= bar.right + 2, (rect.top, rect.bottom))
+            } else {
+                (rect.top >= bar.top - 2 && rect.bottom <= bar.bottom + 2, (rect.left, rect.right))
+            };
+            if inside && interval.1 > interval.0 { found.push(interval); }
         }
         Ok(found)
     }
 
     /// 其他程序嵌进任务栏的窗口（流量监控、额度显示等）。
-    unsafe fn foreign_children(bar: HWND) -> Vec<(i32, i32)> {
-        struct Search { pid: u32, found: Vec<(i32, i32)> }
+    unsafe fn foreign_children(bar: HWND, bounds: Bounds, edge: Dock) -> Vec<(i32, i32)> {
+        struct Search { pid: u32, bounds: Bounds, edge: Dock, found: Vec<(i32, i32)> }
         unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
             let search = &mut *(data.0 as *mut Search);
             if window_pid(hwnd) != search.pid && IsWindowVisible(hwnd).as_bool() {
-                if let Some(rect) = window_bounds(hwnd) { search.found.push((rect.left, rect.right)); }
+                if let Some(rect) = window_bounds(hwnd) {
+                    if rect.right > rect.left && rect.bottom > rect.top {
+                        let (inside, interval) = if search.edge.is_side() {
+                            (rect.left >= search.bounds.left - 2 && rect.right <= search.bounds.right + 2, (rect.top, rect.bottom))
+                        } else {
+                            (rect.top >= search.bounds.top - 2 && rect.bottom <= search.bounds.bottom + 2, (rect.left, rect.right))
+                        };
+                        if inside { search.found.push(interval); }
+                    }
+                }
             }
             BOOL(1)
         }
-        let mut search = Search { pid: window_pid(bar), found: Vec::new() };
+        let mut search = Search { pid: window_pid(bar), bounds, edge, found: Vec::new() };
         let _ = EnumChildWindows(bar, Some(visit), LPARAM(&mut search as *mut Search as isize));
         search.found
     }
@@ -292,8 +356,8 @@ mod watch {
             let ui: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
             for display in crate::display_layout::connected() {
                 let target = Target { screen: display.bounds, work: display.work, scale: display.scale(1.0), island: 0, spot: TaskbarSpot::Auto };
-                let Some((hwnd, bar)) = find_bar(target, None) else { println!("{}：没有底部任务栏", display.label); continue };
-                println!("{} {bar:?} 按钮 {:?} 外来 {:?}", display.label, buttons(&ui, hwnd, bar), foreign_children(hwnd));
+                let Some((hwnd, bar, edge)) = find_bar(target, None) else { println!("{}：没有任务栏", display.label); continue };
+                println!("{} {bar:?} {edge:?} 按钮 {:?} 外来 {:?}", display.label, buttons(&ui, hwnd, bar, edge), foreign_children(hwnd, bar, edge));
                 let start = std::time::Instant::now();
                 for _ in 0..20 { scan(&ui, target, None); }
                 println!("空位 {:?}，单次扫描 {:?}", scan(&ui, target, None), start.elapsed() / 20);
@@ -326,53 +390,53 @@ mod tests {
 
     #[test]
     fn centered_icons_leave_the_left_side_free() {
-        let slot = free_slot(1, BAR, &[(630, 1291), (1479, 1920)], 1.25, TaskbarSpot::Auto, None).unwrap();
+        let slot = free_slot(1, BAR, Dock::Bottom, &[(630, 1291), (1479, 1920)], 1.25, TaskbarSpot::Auto, None).unwrap();
         assert_eq!((slot.left, slot.right, slot.anchor_right), (15, 620, false));
     }
 
     #[test]
     fn embedded_tools_and_left_aligned_icons_are_avoided() {
-        let slot = free_slot(1, BAR, &[(0, 358), (630, 1291), (1479, 1920)], 1.25, TaskbarSpot::Auto, None).unwrap();
+        let slot = free_slot(1, BAR, Dock::Bottom, &[(0, 358), (630, 1291), (1479, 1920)], 1.25, TaskbarSpot::Auto, None).unwrap();
         assert_eq!((slot.left, slot.right, slot.anchor_right), (368, 620, true));
-        let slot = free_slot(1, BAR, &[(0, 700), (1479, 1920)], 1.25, TaskbarSpot::Auto, None).unwrap();
+        let slot = free_slot(1, BAR, Dock::Bottom, &[(0, 700), (1479, 1920)], 1.25, TaskbarSpot::Auto, None).unwrap();
         assert_eq!((slot.left, slot.right, slot.anchor_right), (710, 1469, true));
     }
 
     #[test]
     fn small_changes_keep_the_current_slot() {
-        let first = free_slot(1, BAR, &[(400, 1200), (1580, 1920)], 1.0, TaskbarSpot::Auto, None).unwrap();
+        let first = free_slot(1, BAR, Dock::Bottom, &[(400, 1200), (1580, 1920)], 1.0, TaskbarSpot::Auto, None).unwrap();
         assert!(!first.anchor_right);
-        let next = free_slot(1, BAR, &[(390, 1110), (1580, 1920)], 1.0, TaskbarSpot::Auto, Some(first)).unwrap();
+        let next = free_slot(1, BAR, Dock::Bottom, &[(390, 1110), (1580, 1920)], 1.0, TaskbarSpot::Auto, Some(first)).unwrap();
         assert!(!next.anchor_right, "另一处只宽出一点时不搬家");
-        let next = free_slot(1, BAR, &[(200, 1000), (1580, 1920)], 1.0, TaskbarSpot::Auto, Some(next)).unwrap();
+        let next = free_slot(1, BAR, Dock::Bottom, &[(200, 1000), (1580, 1920)], 1.0, TaskbarSpot::Auto, Some(next)).unwrap();
         assert!(next.anchor_right, "原空位明显变窄后换到更宽的一处");
     }
 
     #[test]
     fn chosen_spot_wins_over_the_widest_one() {
         let buttons = [(630, 1200), (1479, 1920)];
-        let pick = |spot, previous| free_slot(1, BAR, &buttons, 1.25, spot, previous).unwrap();
+        let pick = |spot, previous| free_slot(1, BAR, Dock::Bottom, &buttons, 1.25, spot, previous).unwrap();
         let auto = pick(TaskbarSpot::Auto, None);
         let tray = pick(TaskbarSpot::Tray, Some(auto));
         assert_eq!((auto.left, tray.left, tray.right, tray.anchor_right), (15, 1210, 1469, true));
         assert_eq!(pick(TaskbarSpot::Left, Some(tray)), auto);
         assert!(auto.right < auto.split && auto.split < tray.left, "分界落在图标区：{}", auto.split);
         // 指定的一侧放不下时用剩下的空位。
-        let slot = free_slot(1, BAR, &[(0, 700), (1479, 1920)], 1.25, TaskbarSpot::Left, None).unwrap();
+        let slot = free_slot(1, BAR, Dock::Bottom, &[(0, 700), (1479, 1920)], 1.25, TaskbarSpot::Left, None).unwrap();
         assert_eq!(slot.left, 710);
     }
 
     #[test]
     fn full_or_unread_taskbars_have_no_slot() {
-        assert_eq!(free_slot(1, BAR, &[(0, 1920)], 1.25, TaskbarSpot::Auto, None), None);
-        assert_eq!(free_slot(1, BAR, &[], 1.25, TaskbarSpot::Auto, None), None);
-        assert_eq!(free_slot(1, BAR, &[(40, 1900)], 1.25, TaskbarSpot::Auto, None), None);
+        assert_eq!(free_slot(1, BAR, Dock::Bottom, &[(0, 1920)], 1.25, TaskbarSpot::Auto, None), None);
+        assert_eq!(free_slot(1, BAR, Dock::Bottom, &[], 1.25, TaskbarSpot::Auto, None), None);
+        assert_eq!(free_slot(1, BAR, Dock::Bottom, &[(40, 1900)], 1.25, TaskbarSpot::Auto, None), None);
     }
 
     #[test]
     fn lane_keeps_the_panel_on_screen_and_the_pill_at_its_anchor() {
         let screen = Bounds { top: 0, ..BAR };
-        let slot = Slot { window: 1, bar: BAR, left: 15, right: 620, anchor_right: false, light: false, split: 960 };
+        let slot = Slot { window: 1, bar: BAR, edge: Dock::Bottom, left: 15, right: 620, anchor_right: false, light: false, split: 960 };
         let lane = Lane::new(&slot, screen, 1.25).unwrap();
         assert_eq!((lane.center, lane.height), (300, 48.0));
         let left = lane.center as f32 + (lane.body_center(100.0) - 50.0) * 1.25;
@@ -381,5 +445,36 @@ mod tests {
         let lane = Lane::new(&slot, screen, 1.25).unwrap();
         let right = lane.center as f32 + (lane.body_center(60.0) + 30.0) * 1.25;
         assert!((right - 1469.0).abs() < 0.01);
+        assert_eq!(lane.edge, Dock::Bottom);
+    }
+
+    const BAR_V: Bounds = Bounds { left: 0, top: 0, right: 96, bottom: 2160 };
+
+    #[test]
+    fn vertical_taskbar_slots_run_along_y() {
+        let occupied = [(300, 800), (1300, 1800)];
+        let auto = free_slot(1, BAR_V, Dock::Left, &occupied, 1.5, TaskbarSpot::Auto, None).unwrap();
+        assert_eq!((auto.left, auto.right, auto.anchor_right, auto.split, auto.thickness()), (812, 1288, true, 1050, 96));
+        let top = free_slot(1, BAR_V, Dock::Left, &occupied, 1.5, TaskbarSpot::Left, None).unwrap();
+        assert_eq!((top.left, top.right, top.anchor_right), (18, 288, false));
+        let tray = free_slot(1, BAR_V, Dock::Left, &occupied, 1.5, TaskbarSpot::Tray, None).unwrap();
+        assert_eq!((tray.left, tray.right), (1812, 2142));
+        assert_eq!(free_slot(1, BAR_V, Dock::Left, &[(0, 2160)], 1.5, TaskbarSpot::Auto, None), None);
+    }
+
+    #[test]
+    fn vertical_lane_measures_thickness_and_keeps_panel_on_screen() {
+        let screen = Bounds { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let slot = Slot { window: 1, bar: BAR_V, edge: Dock::Left, left: 812, right: 1288, anchor_right: true, light: false, split: 1050 };
+        let lane = Lane::new(&slot, screen, 1.5).unwrap();
+        assert_eq!((lane.center, lane.height, lane.edge), (1183, 64.0, Dock::Left));
+        assert!((lane.width - 476.0 / 1.5).abs() < 0.01);
+        assert!(lane.vertical());
+        let left = lane.center as f32 + (lane.body_center(200.0) - 100.0) * 1.5;
+        assert!((left - 988.0).abs() < 0.01);
+        // 靠近屏幕上沿的空位：面板中心收在屏幕内，不顶出屏幕。
+        let top = Slot { left: 0, right: 300, anchor_right: false, ..slot };
+        let lane = Lane::new(&top, screen, 1.5).unwrap();
+        assert_eq!(lane.center, 225);
     }
 }

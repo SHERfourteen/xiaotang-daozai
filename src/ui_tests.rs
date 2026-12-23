@@ -2059,11 +2059,16 @@ fn island_drag_frame(h:&mut H,bounds:crate::display_layout::Bounds,ppp:f32,point
 
 fn island_drag_input(h:&mut H,bounds:crate::display_layout::Bounds,ppp:f32,pointer:Option<Pos2>,button:Option<(bool,Pos2)>)->Rect {
     use crate::{display_layout,side_dock};
-    let dock=h.app.settings.dock;
+    let dock=h.app.dock();
     let canvas=h.app.canvas(h.app.canvas_width());
     let (width,height)=if dock.is_side(){canvas.side}else{(canvas.width,canvas.height)};
     let offset=h.app.placement_offset();
-    let (x,y)=if let Some((center,height))=h.app.taskbar_placement(){Some((center-(width*ppp/2.0).round() as i32,bounds.bottom-(height*ppp).round() as i32))}
+    let (x,y)=if let Some((center,extent))=h.app.taskbar_placement(){
+        if dock.is_side() {
+            let h=(canvas.side.1*ppp).round() as i32;
+            Some((if dock==crate::model::Dock::Left {bounds.left}else{bounds.right-(canvas.side.0*ppp).round() as i32},center-(h as f32/2.0).round() as i32))
+        } else {Some((center-(width*ppp/2.0).round() as i32,bounds.bottom-(extent*ppp).round() as i32))}
+    }
         else if dock.is_side(){display_layout::side_origin(bounds,dock,(width,height),side_dock::SIDE_HALF_EXTENT,ppp,offset)}
         else{display_layout::canvas_origin(bounds,dock,ppp,offset,&canvas)}.unwrap();
     let screen=Rect::from_min_max(Pos2::new((bounds.left-x) as f32/ppp,(bounds.top-y) as f32/ppp),Pos2::new((bounds.right-x) as f32/ppp,(bounds.bottom-y) as f32/ppp));
@@ -2176,7 +2181,7 @@ fn every_notice_opens_above_the_taskbar_even_while_lyrics_play() {
         let mut h=H::new();
         h.app.settings.dock=crate::model::Dock::Bottom;h.app.settings.taskbar=true;h.app.settings.taskbar_pill=pill;
         h.app.settings.pet=false;h.app.settings.island_lyrics=lyrics;h.app.settings.read_notifications=true;h.app.notification_apps.observe("mail.app","邮件");h.app.settings.qq_only=false;h.app.settings.wechat_notifications=true;h.app.settings.feishu_notifications=true;
-        h.app.set_taskbar_slot(Some(Slot{window:1,bar,left,right,anchor_right,light:false,split:960}));
+        h.app.set_taskbar_slot(Some(Slot{window:1,bar,edge:crate::model::Dock::Bottom,left,right,anchor_right,light:false,split:960}));
         h.app.update_taskbar_lane(Some(bounds),ppp);
         h.media=crate::smtc::NowPlaying{source:"cloudmusic.exe".into(),title:"歌曲".into(),artist:"歌手".into(),duration:120.0,playing:lyrics,
             playback_type:crate::smtc::MediaKind::Music,..Default::default()};
@@ -2224,7 +2229,7 @@ fn taskbar_dock_ignores_shapes_that_do_not_fit_it() {
     assert!(h.app.effective_minimal());
     h.app.settings.taskbar=true;
     let bounds=crate::display_layout::Bounds{left:0,top:0,right:1920,bottom:1200};
-    let slot=crate::taskbar_lane::Slot{window:1,bar:crate::display_layout::Bounds{top:1140,..bounds},left:15,right:620,anchor_right:false,light:true,split:960};
+    let slot=crate::taskbar_lane::Slot{window:1,bar:crate::display_layout::Bounds{top:1140,..bounds},edge:crate::model::Dock::Bottom,left:15,right:620,anchor_right:false,light:true,split:960};
     h.app.set_taskbar_slot(Some(slot));h.app.update_taskbar_lane(Some(bounds),1.25);
     assert!(h.app.pill() && !h.app.effective_minimal(),"任务栏里始终显示完整内容");
     assert_eq!(h.app.island_palette(),Some(crate::skin_paint::TASKBAR_LIGHT),"浅色任务栏用深色文字");
@@ -2234,8 +2239,43 @@ fn taskbar_dock_ignores_shapes_that_do_not_fit_it() {
     assert_eq!(h.app.island_palette(),h.app.skin_palette(),"胶囊样式沿用皮肤");
 }
 
+#[test]
+fn vertical_taskbar_dock_places_the_capsule_and_opens_inward() {
+    use crate::{display_layout::Bounds, model::Dock, taskbar_lane::Slot};
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bounds = Bounds { left: 0, top: 0, right: 1920, bottom: 1200 };
+    let ppp = 1.25;
+    let bar = Bounds { left: 0, top: 0, right: 60, bottom: 1200 };
+    let mut h = H::new();
+    h.app.settings.dock = Dock::Bottom;
+    h.app.settings.taskbar = true;
+    h.app.settings.pet = false;
+    let slot = Slot { window: 1, bar, edge: Dock::Left, left: 300, right: 900, anchor_right: false, light: true, split: 600 };
+    h.app.set_taskbar_slot(Some(slot));
+    h.app.update_taskbar_lane(Some(bounds), ppp);
+    assert_eq!(h.app.dock(), Dock::Left, "任务栏在左侧时按左停靠排版");
+    assert!(h.app.side() && h.app.pill());
+    assert_eq!(h.app.island_palette(), Some(crate::skin_paint::TASKBAR_LIGHT), "浅色任务栏用深色文字");
+    let away = Some(Pos2::new(900.0, 200.0));
+    let mut screen = Rect::NOTHING;
+    for _ in 0..120 { screen = island_drag_frame(&mut h, bounds, ppp, away, None); }
+    let rest = h.app.last_island.translate(-screen.min.to_vec2()) * ppp;
+    assert!((rest.left() - 7.5).abs() < 2.5, "胶囊在任务栏厚度内居中：{rest:?}");
+    assert!((rest.top() - 300.0).abs() < 2.5, "从空位起点开始：{rest:?}");
+    assert!(rest.right() <= 60.0, "留在任务栏厚度内：{rest:?}");
+    assert!(rest.bottom() <= 900.0, "不超出空位：{rest:?}");
+    assert!(!h.app.open);
+    // 悬停胶囊展开，面板滑到任务栏内侧。
+    let cursor = Some(Pos2::new(rest.center().x / ppp, rest.center().y / ppp));
+    for _ in 0..120 { screen = island_drag_frame(&mut h, bounds, ppp, cursor, None); }
+    assert!(h.app.open, "悬停应展开");
+    let panel = h.app.last_island.translate(-screen.min.to_vec2()) * ppp;
+    assert!((panel.left() - 67.5).abs() < 3.0, "展开面板贴着任务栏内侧：{panel:?}");
+    assert!(panel.right() <= 1920.0 && panel.top() >= 0.0 && panel.bottom() <= 1200.0, "面板留在屏幕内：{panel:?}");
+}
+
 fn taskbar_test_slot(left:i32,right:i32,anchor_right:bool)->crate::taskbar_lane::Slot {
-    crate::taskbar_lane::Slot{window:1,bar:crate::display_layout::Bounds{left:0,top:1140,right:1920,bottom:1200},left,right,anchor_right,light:false,split:960}
+    crate::taskbar_lane::Slot{window:1,bar:crate::display_layout::Bounds{left:0,top:1140,right:1920,bottom:1200},edge:crate::model::Dock::Bottom,left,right,anchor_right,light:false,split:960}
 }
 
 #[test]
@@ -2437,7 +2477,7 @@ fn taskbar_dock_rests_in_the_slot_and_opens_above_the_taskbar() {
             h.app.settings.taskbar=true;
             h.app.settings.island_shape=shape;
             h.app.set_minimal(minimal);
-            h.app.set_taskbar_slot(Some(Slot{window:1,bar,left,right,anchor_right,light:false,split:960}));
+            h.app.set_taskbar_slot(Some(Slot{window:1,bar,edge:crate::model::Dock::Bottom,left,right,anchor_right,light:false,split:960}));
             h.app.update_taskbar_lane(Some(bounds),ppp);
             let mut screen=Rect::NOTHING;
             for _ in 0..90 {screen=island_drag_frame(&mut h,bounds,ppp,None,None);}

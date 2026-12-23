@@ -548,7 +548,7 @@ fn workbench_opens_clear_of_the_taskbar_and_shows_notices_whole() {
             h.app.todos.items.iter_mut().for_each(|item| item.due = None);
             h.app.settings.read_notifications = true;
             h.app.notification_apps.observe("mail.app", "邮件");
-            h.app.set_taskbar_slot(Some(Slot { window: 1, bar: Bounds { top: 1140, ..bounds }, left, right, anchor_right, light: false, split: 960 }));
+            h.app.set_taskbar_slot(Some(Slot { window: 1, bar: Bounds { top: 1140, ..bounds }, edge: Dock::Bottom, left, right, anchor_right, light: false, split: 960 }));
             h.app.update_taskbar_lane(Some(bounds), 1.25);
             let away = Some(Pos2::new(900.0, 200.0));
             let name = format!("lane-{}-{left}", skin.key());

@@ -4165,10 +4165,14 @@ impl App {
                             }));
                             if self.settings.dock.is_side() {settings_hint(ui,crate::tr!("左右停靠时竖向排列；吉祥物和岛上歌词在顶部或底部停靠时显示。", "Side docking uses a vertical layout. Dock at the top or bottom for the mascot and lyrics."));}
                             let taskbar=self.settings.in_taskbar();
-                            if taskbar {settings_hint(ui,crate::tr!("仅支持底部横向任务栏。竖向任务栏可改选左侧或右侧停靠。展开后岛仔停在任务栏上方，按住日期时间可拖进或拖出任务栏。空位不足时从末尾收起常驻组件，放不下或任务栏自动隐藏时改为底部停靠。", "Only bottom taskbars are supported. For a vertical taskbar, choose Left or Right. The island opens above the taskbar. Drag the date and time to move it in or out. Items hide from the end as space runs out. If nothing fits or the taskbar auto-hides, the island docks at the bottom."));}
+                            if taskbar {settings_hint(ui,crate::tr!("支持底部的横向任务栏，以及贴在屏幕左、右边的竖向任务栏。竖向任务栏里岛仔收成竖向胶囊，展开面板从任务栏内侧滑出；横向任务栏展开后停在任务栏上方。按住日期时间可拖进或拖出任务栏。空位不足时从末尾收起常驻组件，放不下或任务栏自动隐藏时改为底部停靠。", "Supports bottom taskbars and vertical taskbars on the left or right edge. On a vertical taskbar the island collapses into a vertical capsule and opens inward; on a bottom taskbar it opens above. Drag the date and time to move it in or out. Items hide from the end as space runs out. If nothing fits or the taskbar auto-hides, the island docks at the bottom."));}
                             if taskbar {
+                                let vertical=self.taskbar_lane.is_some_and(|lane|lane.vertical());
                                 settings_control_row_right(ui,crate::tr!("任务栏位置", "Taskbar Spot"),|ui|{
-                                    let spots=crate::model::TaskbarSpot::ALL.map(|spot|(spot,spot.label()));
+                                    let spots=crate::model::TaskbarSpot::ALL.map(|spot|(spot,match spot {
+                                        crate::model::TaskbarSpot::Left if vertical => crate::tr!("顶部", "Top"),
+                                        _ => spot.label(),
+                                    }));
                                     settings_segmented(ui,&mut self.settings.taskbar_spot,&spots,64.0);
                                 });
                                 settings_control_row_right(ui,crate::tr!("样式", "Style"),|ui|{

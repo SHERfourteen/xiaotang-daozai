@@ -694,7 +694,7 @@ impl eframe::App for Shell {
         }
         input.predicted_dt=self.interaction_interval.as_secs_f32();
         if self.native.is_none() {return;}
-        let size=if self.app.settings.dock.is_side() {
+        let size=if self.app.dock().is_side() {
             let side = self.app.canvas(0.0).side;
             egui::vec2(side.0, side.1)
         } else {
@@ -868,7 +868,7 @@ impl eframe::App for Shell {
             let moving_display=self.placed && (self.app.dragging_position() || self.placement_key.0!=placement_key.0);
             self.placement_key=placement_key;
             let scale=display.filter(|_|moving_display).map_or(self.placement_scale,|d|d.scale(island_scale*ctx.zoom_factor()));
-            if bounds.is_some_and(|b|self.native.as_mut().is_some_and(|w|w.place_on_display(scale,b,offset,self.app.settings.dock,shift,self.app.canvas(self.horizontal_width),lane))) {
+            if bounds.is_some_and(|b|self.native.as_mut().is_some_and(|w|w.place_on_display(scale,b,offset,self.app.dock(),shift,self.app.canvas(self.horizontal_width),lane))) {
                 self.placed_bounds=bounds;
                 self.placed_lane=lane;
                 self.placed_canvas=Some(self.app.canvas(self.horizontal_width));
@@ -1125,7 +1125,7 @@ impl eframe::App for Shell {
                 let width = self.horizontal_width;
                 #[cfg(not(windows))]
                 let width = app::WIN_W;
-                let size=if self.app.settings.dock.is_side() {let side=self.app.canvas(0.0).side;egui::vec2(side.0,side.1)} else {egui::vec2(width,self.app.canvas_height())};
+                let size=if self.app.dock().is_side() {let side=self.app.canvas(0.0).side;egui::vec2(side.0,side.1)} else {egui::vec2(width,self.app.canvas_height())};
                 let win = egui::Rect::from_min_size(ui.max_rect().min,size);
                 let mut draw = || self.app.frame(ui, win, &env);
                 #[cfg(all(windows, feature = "sdk-material"))]
@@ -1139,7 +1139,7 @@ impl eframe::App for Shell {
         #[cfg(windows)]
         self.mcp.poll(&mut self.app, ctx, env.screen_locked);
         #[cfg(windows)]
-        if !self.app.settings.dock.is_side() && self.next_horizontal_width(ctx.pixels_per_point()) != self.horizontal_width {
+        if !self.app.dock().is_side() && self.next_horizontal_width(ctx.pixels_per_point()) != self.horizontal_width {
             ctx.request_repaint();
         }
         let draw_cost=frame_start.elapsed()-pre_cost;
@@ -1298,7 +1298,7 @@ impl eframe::App for Shell {
             let strip_hover=out.strip_hover_area.filter(|_|interactive);
             let outside_hover_cursor=env.desktop_cursor.filter(|_| interactive && out.watch_outside_hover);
             let hover_start=Instant::now();
-            native.watch_outside_hover(pill_hover,strip_hover,outside_hover_cursor,ppp,self.app.settings.dock);
+            native.watch_outside_hover(pill_hover,strip_hover,outside_hover_cursor,ppp,self.app.dock());
             let now=Instant::now();
             native_cost=now-native_start;
             window_timings=Some((timings,hover_start-repaint_start,now-hover_start));
