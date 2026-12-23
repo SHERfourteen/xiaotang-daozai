@@ -120,6 +120,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           $upstream = (git rev-parse --short upstream/main).Trim()
           $sha = (git rev-parse --short HEAD).Trim()
