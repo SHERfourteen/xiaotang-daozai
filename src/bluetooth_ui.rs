@@ -409,21 +409,29 @@ impl App {
             left+=w+8.0;
         }
     }
-    pub(crate) fn draw_wireless_side(&mut self,c:&Card,cx:f32,y:f32) {
-        let Some(device)=self.wireless_resident().into_iter().next() else{return;};
-        let spec=RingSpec{r:11.0,w:2.2,icon:12.0,live:false,enter:1.0,hover:false,linked:self.wireless_linked(&device)};
-        let value=self.resident_value(&device);
-        let ring_y=if value {y-6.0} else {y};
-        let fx=self.wireless_fx.get(&device.id);
-        ring(c,cx,ring_y,&spec,&device,fx,self.t);
-        if value {reading(c,cx,y+14.0,8.5,&device,fx,self.t,false,1.0,true,false);}
-        let hit=c.hit(cx-17.0,y-18.0,34.0,37.0,"wireless-side");
-        let tip=if device.xbox_battery.is_some()||device.reading.as_ref().is_some_and(|reading|reading.source==BatterySource::AirPods) {
-            format!("{} · {}",device.name,battery_label(&device))
-        } else {
-            device.name.clone()
-        };
-        if crate::quota_ui::bar_tooltip(hit,tip).clicked(){self.wireless_focus=Some(device.id.clone());self.show_page(BLUETOOTH_PAGE);}
+    pub(crate) fn draw_wireless_side(&mut self,c:&Card,cx:f32,y:f32,count:usize) {
+        let devices=self.wireless_resident();
+        if devices.is_empty() {return;}
+        let count=count.max(1).min(devices.len());
+        // 竖向胶囊里每台设备占 37 高：电量环在上、读数在下，两台时上下排列。
+        let step=37.0;
+        let start=y-(count as f32-1.0)*step/2.0;
+        for (index,device) in devices.iter().take(count).enumerate() {
+            let slot_y=start+index as f32*step;
+            let spec=RingSpec{r:11.0,w:2.2,icon:12.0,live:false,enter:1.0,hover:false,linked:self.wireless_linked(device)};
+            let value=self.resident_value(device);
+            let ring_y=if value {slot_y-6.0} else {slot_y};
+            let fx=self.wireless_fx.get(&device.id);
+            ring(c,cx,ring_y,&spec,device,fx,self.t);
+            if value {reading(c,cx,slot_y+14.0,8.5,device,fx,self.t,false,1.0,true,false);}
+            let hit=c.hit(cx-17.0,slot_y-18.0,34.0,37.0,("wireless-side",&device.id));
+            let tip=if device.xbox_battery.is_some()||device.reading.as_ref().is_some_and(|reading|reading.source==BatterySource::AirPods) {
+                format!("{} · {}",device.name,battery_label(device))
+            } else {
+                device.name.clone()
+            };
+            if crate::quota_ui::bar_tooltip(hit,tip).clicked(){self.wireless_focus=Some(device.id.clone());self.show_page(BLUETOOTH_PAGE);}
+        }
     }
 
     pub(crate) fn page_wireless(&mut self,c:&Card,env:&Env) {

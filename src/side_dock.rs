@@ -25,7 +25,7 @@ pub const SIDE_HALF_EXTENT: f32 = 150.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SideItem {
-    Clock, Date(f32), Weather, Battery, Music, Focus, Bell, Wireless, Performance(f32),
+    Clock, Date(f32), Weather, Battery, Music, Focus, Bell, Wireless(usize), Performance(f32),
     #[cfg(feature="sdk-js")]
     Pinned(usize),
     /// AI 额度：账号下标（None 为「+N」）与高度。
@@ -37,7 +37,7 @@ impl SideItem {
         match self {
             #[cfg(feature="sdk-js")]
             Self::Pinned(_) => PINNED_HEIGHT,
-            Self::Performance(h) | Self::Date(h) => h, Self::Clock => if clock_seconds {46.0}else{32.0}, Self::Weather => 40.0, Self::Wireless=>37.0, Self::Battery => 20.0, Self::Music => 18.0, Self::Focus => 22.0, Self::Bell => 22.0, Self::Quota(_, h) => h }
+            Self::Performance(h) | Self::Date(h) => h, Self::Clock => if clock_seconds {46.0}else{32.0}, Self::Weather => 40.0, Self::Wireless(count)=>37.0*count as f32, Self::Battery => 20.0, Self::Music => 18.0, Self::Focus => 22.0, Self::Bell => 22.0, Self::Quota(_, h) => h }
     }
 }
 
@@ -61,7 +61,8 @@ impl App {
             ResidentDate::LunarOnly | ResidentDate::Lunar=>items.push(SideItem::Date(44.0)),
         }
         if self.weather_pill().is_some() {items.push(SideItem::Weather);}
-        if !self.wireless_resident().is_empty(){items.push(SideItem::Wireless);}
+        let wireless=self.wireless_resident().len();
+        if wireless>0 {items.push(SideItem::Wireless(wireless));}
         if self.settings.show_battery && self.resident_power.0.is_some() { items.push(SideItem::Battery); }
         if self.performance_on_bar() {items.push(SideItem::Performance(self.settings.performance_bar.side_height(self.live_performance_metrics(),&self.settings.performance_metric_order)));}
         if self.media.is_music() { items.push(SideItem::Music); }
@@ -78,7 +79,7 @@ impl App {
                     SideItem::Battery => bar::BATTERY,
                     SideItem::Music => bar::MUSIC,
                     SideItem::Focus => bar::FOCUS,
-                    SideItem::Wireless => bar::BLUETOOTH,
+                    SideItem::Wireless(_) => bar::BLUETOOTH,
                     SideItem::Performance(_) => bar::PERFORMANCE,
                     SideItem::Quota(..) => bar::QUOTA,
                     SideItem::Bell => bar::BELL,
@@ -195,7 +196,7 @@ impl App {
                 }
                 SideItem::Date(_) => if let Some(day)=resident_day {day.draw_side(c,cx,mid);},
                 SideItem::Weather => self.draw_side_weather(c,cx,mid),
-                SideItem::Wireless=>self.draw_wireless_side(c,cx,mid),
+                SideItem::Wireless(count)=>self.draw_wireless_side(c,cx,mid,count),
                 SideItem::Battery => paint::battery(c, cx, mid, env.battery, env.charging, 0.72),
                 SideItem::Music => paint::playback_bars(c, cx, mid, self.t, self.media.playing, theme::WHITE),
                 SideItem::Focus => {

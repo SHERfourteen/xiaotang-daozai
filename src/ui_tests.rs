@@ -6024,7 +6024,7 @@ fn wireless_module_hides_resident_shortcuts_and_exits_detail() {
         let id=if dock==Dock::Top {
             egui::Id::new(("card",true,("wireless-resident","keyboard")))
         } else {
-            egui::Id::new(("card",true,"wireless-side"))
+            egui::Id::new(("card",true,("wireless-side","keyboard")))
         };
         for _ in 0..60 {frame(&mut h,None,vec![]);}
         let shortcut=h.ctx.read_response(id).expect("启用时应有常驻入口").rect.center();
@@ -6042,6 +6042,35 @@ fn wireless_module_hides_resident_shortcuts_and_exits_detail() {
         assert_ne!(h.app.page(),BLUETOOTH_PAGE);
         assert!(!h.app.settings_open);
     }
+}
+
+#[test]
+fn side_dock_lists_both_resident_wireless_devices() {
+    use crate::{app::BLUETOOTH_PAGE,bt::Device,model::Dock};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.dock=Dock::Left;
+    h.app.settings.pet=false;
+    h.app.settings.notifications=false;
+    h.bt.push(Device{id:"keyboard".into(),name:"键盘".into(),battery:Some(93),..Default::default()});
+    h.bt.push(Device{id:"mouse".into(),name:"鼠标".into(),battery:Some(41),..Default::default()});
+    for _ in 0..60 {side_frame_events(&mut h,None,vec![]);}
+    let mouse=egui::Id::new(("card",true,("wireless-side","mouse")));
+    let keyboard=egui::Id::new(("card",true,("wireless-side","keyboard")));
+    let m=h.ctx.read_response(mouse).expect("电量较低的设备应有常驻入口").rect;
+    let k=h.ctx.read_response(keyboard).expect("第二台设备应有常驻入口").rect;
+    assert!(m.bottom()<=k.top()+1.0,"两台设备应竖向排列且不重叠：{m:?} / {k:?}");
+    for pct in ["41%","93%"] {
+        assert!(h.shapes.iter().any(|s| match &s.shape { egui::Shape::Text(t) if t.galley.text()==pct => true, _=>false}),"读数 {pct} 应绘制在竖向胶囊里");
+    }
+    assert!(h.app.side_items().iter().any(|item| *item==crate::side_dock::SideItem::Wireless(2)),"竖向胶囊应为两台设备预留高度");
+    let c=k.center();
+    side_frame_events(&mut h,Some(c),vec![egui::Event::PointerMoved(c)]);
+    for pressed in [true,false] {
+        side_frame_events(&mut h,Some(c),vec![egui::Event::PointerButton{pos:c,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);
+    }
+    assert_eq!(h.app.page(),BLUETOOTH_PAGE);
+    assert_eq!(h.app.wireless_focus.as_deref(),Some("keyboard"));
 }
 
 #[test]

@@ -1781,7 +1781,7 @@ mod tests {
         frame(&mut app, &mut env);
         let items = app.side_items();
         assert_eq!(items.first(), Some(&SideItem::Pinned(1)));
-        assert_eq!(items.get(1), Some(&SideItem::Wireless));
+        assert_eq!(items.get(1), Some(&SideItem::Wireless(1)));
         assert_eq!(app.settings.resident_order, saved);
         Ok(())
     }
